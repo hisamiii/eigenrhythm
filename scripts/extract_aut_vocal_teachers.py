@@ -256,8 +256,14 @@ def extract_aut_vocal_teachers(
     model_id: str = DEFAULT_AUT_MODEL_ID,
     item_stems: list[str] | None = None,
     rms_norm_dbfs: float | None = None,
+    resume_state_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run vocal-gated AuT extraction in bounded batches and write static-shape memmaps."""
+    """Run vocal-gated AuT extraction in bounded batches and write static-shape memmaps.
+
+    #1020 4.4.1 streaming append/resume: when `resume_state_path` is given and both the state
+    file and the memmaps already exist, reopen `r+` without zeroing and skip item ids recorded in
+    the state (idempotent resume across per-tar slices). Geometry mismatches fail closed.
+    """
     t0 = time.monotonic()
     if n_items <= 0:
         raise ValueError(f"n_items must be > 0, got {n_items}")
@@ -275,12 +281,27 @@ def extract_aut_vocal_teachers(
     msk_path = out_dir / "vocal_teacher_mask.npy"
     wgt_path = out_dir / "vocal_teacher_weight.npy"
 
-    emb_mm = np.lib.format.open_memmap(emb_path, mode="w+", dtype=np.float16, shape=(n_items, teacher_dim))
-    msk_mm = np.lib.format.open_memmap(msk_path, mode="w+", dtype=bool, shape=(n_items,))
-    wgt_mm = np.lib.format.open_memmap(wgt_path, mode="w+", dtype=np.float32, shape=(n_items,))
-    emb_mm[:] = 0
-    msk_mm[:] = False
-    wgt_mm[:] = 0.0
+    append_mode = False
+    prev_seen: set[int] = set()
+    if resume_state_path is not None and Path(resume_state_path).is_file() and emb_path.is_file():
+        st = np.load(Path(resume_state_path))
+        if int(st["n_items"]) != int(n_items) or int(st["teacher_dim"]) != int(teacher_dim):
+            raise RuntimeError(
+                f"FAIL-CLOSED: AuT resume state geometry mismatch: state n_items={int(st['n_items'])} "
+                f"teacher_dim={int(st['teacher_dim'])} vs requested n_items={int(n_items)} "
+                f"teacher_dim={int(teacher_dim)}"
+            )
+        prev_seen = set(int(x) for x in np.asarray(st["seen_ids"], dtype=np.int64).tolist())
+        append_mode = True
+
+    mm_mode = "r+" if append_mode else "w+"
+    emb_mm = np.lib.format.open_memmap(emb_path, mode=mm_mode, dtype=np.float16, shape=(n_items, teacher_dim))
+    msk_mm = np.lib.format.open_memmap(msk_path, mode=mm_mode, dtype=bool, shape=(n_items,))
+    wgt_mm = np.lib.format.open_memmap(wgt_path, mode=mm_mode, dtype=np.float32, shape=(n_items,))
+    if not append_mode:
+        emb_mm[:] = 0
+        msk_mm[:] = False
+        wgt_mm[:] = 0.0
 
     pending_ids: list[int] = []
     pending_wavs: list[np.ndarray] = []
@@ -313,6 +334,7 @@ def extract_aut_vocal_teachers(
         pending_weights.clear()
 
     seen_ids: set[int] = set()
+    n_resumed_skip = 0
     # P0-3 guard: apply rms_normalize_tanh strictly ONCE (never both here AND inside encoder_fn).
     enc_handles_rms = bool(getattr(encoder_fn, "handles_rms_norm", False))
     apply_loop_rms = (rms_norm_dbfs is not None) and (not enc_handles_rms)
@@ -322,6 +344,11 @@ def extract_aut_vocal_teachers(
             raise ValueError(f"FAIL-CLOSED: item id {idx} out of range [0, {n_items})")
         if idx in seen_ids:
             raise ValueError(f"FAIL-CLOSED: duplicate item id {idx}")
+        if idx in prev_seen:
+            # already extracted by an earlier streaming slice: idempotent skip
+            seen_ids.add(idx)
+            n_resumed_skip += 1
+            continue
         seen_ids.add(idx)
 
         wav_f = np.asarray(wav, dtype=np.float32)
@@ -367,14 +394,30 @@ def extract_aut_vocal_teachers(
             else None
         )
     )
+    # #1020 4.4.1: persist resume state (UNION of previous + this slice's seen ids), atomically.
+    all_seen = seen_ids | prev_seen
+    if resume_state_path is not None:
+        p = Path(resume_state_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.parent / (p.name + ".tmp.npz")
+        np.savez(
+            tmp,
+            seen_ids=np.asarray(sorted(all_seen), dtype=np.int64),
+            n_items=np.int64(n_items),
+            teacher_dim=np.int64(teacher_dim),
+        )
+        tmp.replace(p)
+
     summary = {
         "status": "completed",
         "model_id": model_id,
         "teacher_dim": int(teacher_dim),
         "n_items": int(n_items),
-        "n_seen": len(seen_ids),
+        "n_seen": len(all_seen),
         "n_extracted": int(n_extracted),
         "n_gated_skip": int(n_gated_skip),
+        "append_mode": bool(append_mode),
+        "n_resumed_skip": int(n_resumed_skip),
         "p_vocal_low": float(p_vocal_low),
         "p_vocal_high": float(p_vocal_high),
         "rms_norm_dbfs": eff_rms_dbfs,
@@ -409,13 +452,17 @@ def load_lake_manifest_for_aut(
     lake_manifest_path: Path,
     *,
     max_items: int = 0,
+    require_zero_overlap_verified: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Load and validate a `build_700k_lake_manifest.py` manifest for AuT streaming."""
     doc = json.loads(lake_manifest_path.read_text(encoding="utf-8"))
     report = doc.get("report") or {}
-    if report.get("zero_overlap_verified") is False:
+    zoov = report.get("zero_overlap_verified")
+    if zoov is False or (require_zero_overlap_verified and zoov is not True):
+        # G1 fail-closed: explicit False always rejects; with require_zero_overlap_verified a
+        # MISSING key also rejects (legacy check only rejected explicit False).
         raise RuntimeError(
-            f"FAIL-CLOSED: lake manifest {lake_manifest_path} reports zero_overlap_verified=False"
+            f"FAIL-CLOSED: lake manifest {lake_manifest_path} reports zero_overlap_verified={zoov!r}"
         )
     tracks = list(doc.get("tracks") or [])
     if not tracks:
@@ -431,8 +478,12 @@ def iter_lake_tar_audio(
     *,
     local_tar_root: Path | None = None,
     max_decode_s: float | None = 60.0,
+    slot_offset: int = 0,
 ) -> Iterator[tuple[int, np.ndarray]]:
-    """Stream decoded 24 kHz stereo waveforms from tar archives referenced by `tracks`."""
+    """Stream decoded 24 kHz stereo waveforms from tar archives referenced by `tracks`.
+
+    #1020 4.4.1: `slot_offset` shifts yielded item ids to global store slots (streaming slices).
+    """
     from extract_731_v3_stores_v6e1 import decode_stereo_24k
 
     by_tar: dict[str, list[tuple[int, str, str]]] = {}
@@ -462,7 +513,7 @@ def iter_lake_tar_audio(
                     continue
                 raw_bytes = fh.read()
                 wav = decode_stereo_24k(raw_bytes, max_s=max_decode_s)
-                yield idx, wav
+                yield idx + int(slot_offset), wav
 
 
 def _resolve_qwen3_audio_tower(model: Any) -> Any:
@@ -749,6 +800,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--model-id", type=str, default=DEFAULT_AUT_MODEL_ID)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--n-items", type=int, default=0, help="Override total item slots (0 = len(lake tracks)).")
+    p.add_argument("--slot-offset", type=int, default=0, help="#1020 4.4.1: global slot offset of this manifest slice (streaming append).")
+    p.add_argument("--resume-state", type=str, default="", help="#1020 4.4.1: resume-state npz path; enables append/resume mode.")
+    p.add_argument(
+        "--require-zero-overlap-verified",
+        action="store_true",
+        help="G1 fail-closed: reject manifests whose zero_overlap_verified key is missing (not just explicit False).",
+    )
     p.add_argument("--max-items", type=int, default=0, help="Optional cap on lake tracks to process (0 = all).")
     p.add_argument("--max-decode-s", type=float, default=60.0, help="Max seconds decoded per track (0 = full).")
     p.add_argument("--src-sr", type=int, default=LAKE_AUDIO_SR)
@@ -787,10 +845,19 @@ def run_cli(
     if not Path(args.lake_manifest).is_file():
         raise SystemExit(f"FAIL-CLOSED: --lake-manifest not found: {args.lake_manifest}")
 
-    tracks, stems = load_lake_manifest_for_aut(Path(args.lake_manifest), max_items=int(args.max_items))
-    n_items = int(args.n_items) if int(args.n_items) > 0 else len(tracks)
-    if n_items < len(tracks):
-        raise SystemExit(f"FAIL-CLOSED: --n-items ({n_items}) < len(tracks) ({len(tracks)})")
+    tracks, stems = load_lake_manifest_for_aut(
+        Path(args.lake_manifest),
+        max_items=int(args.max_items),
+        require_zero_overlap_verified=bool(getattr(args, "require_zero_overlap_verified", False)),
+    )
+    slot_offset = max(0, int(getattr(args, "slot_offset", 0) or 0))
+    resume_state_raw = str(getattr(args, "resume_state", "") or "").strip()
+    resume_state_path = Path(resume_state_raw) if resume_state_raw else None
+    n_items = int(args.n_items) if int(args.n_items) > 0 else (slot_offset + len(tracks))
+    if n_items < slot_offset + len(tracks):
+        raise SystemExit(
+            f"FAIL-CLOSED: --n-items ({n_items}) < slot_offset ({slot_offset}) + len(tracks) ({len(tracks)})"
+        )
 
     max_decode_s = float(args.max_decode_s) if float(args.max_decode_s) > 0.0 else None
     eff_vad = vad_fn if vad_fn is not None else _build_vad_fn(args.vad_backend, sr=int(args.src_sr))
@@ -798,6 +865,7 @@ def run_cli(
         tracks,
         local_tar_root=Path(args.local_tar_root) if args.local_tar_root is not None else None,
         max_decode_s=max_decode_s,
+        slot_offset=slot_offset,
     )
     if encoder_fn is None:
         # Single-pass RMS normalization happens strictly inside _encode on 16 kHz mono right before processor().
@@ -822,6 +890,7 @@ def run_cli(
             batch_size=int(args.batch_size),
             model_id=str(args.model_id),
             item_stems=stems,
+            resume_state_path=resume_state_path,
         )
 
     return extract_aut_vocal_teachers(
@@ -837,6 +906,7 @@ def run_cli(
         model_id=str(args.model_id),
         item_stems=stems,
         rms_norm_dbfs=args.rms_norm_dbfs,
+        resume_state_path=resume_state_path,
     )
 
 

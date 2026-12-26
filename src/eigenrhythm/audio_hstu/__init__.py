@@ -13,6 +13,7 @@ from eigenrhythm.audio_hstu.losses import (
     AudioHSTULossConfig,
     AudioHSTULossOutput,
     scheduled_maxsim_temp,
+    shuffled_positives_null_control,
 )
 from eigenrhythm.audio_hstu.model import (
     AspectSkipVetoHead,
@@ -50,4 +51,5 @@ __all__ = [
     "compute_static_top5_csls_hubness",
     "fuse_item_projection_into_encoder",
     "scheduled_maxsim_temp",
+    "shuffled_positives_null_control",
 ]

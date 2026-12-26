@@ -976,6 +976,68 @@ def load_v3_init_ckpt(
     return encoder, actual_sha, payload
 
 
+def open_aspect_store_memmaps(
+    asp_dir: Path,
+    *,
+    n_rows: int,
+    n_aspects: int,
+    d_aspect: int,
+    n_arc: int,
+    dynamics_dim: int,
+    append: bool,
+) -> tuple[np.memmap, np.memmap, np.memmap]:
+    """#1020 4.4.1: open (or create) the compact v3_aspects memmaps.
+
+    `append=True` opens existing files `r+` WITHOUT zeroing (streaming resume); otherwise files are
+    created `w+` and zeroed. Shape mismatches against existing files fail closed via open_memmap.
+    """
+    mode = "r+" if append else "w+"
+    asp_mm = np.lib.format.open_memmap(asp_dir / "aspects.npy", mode=mode, dtype=np.float16, shape=(n_rows, n_aspects, d_aspect))
+    arc_mm = np.lib.format.open_memmap(asp_dir / "arc_tokens.npy", mode=mode, dtype=np.float16, shape=(n_rows, n_arc, d_aspect))
+    dyn_mm = np.lib.format.open_memmap(asp_dir / "dynamics_16.npy", mode=mode, dtype=np.float16, shape=(n_rows, dynamics_dim))
+    if not append:
+        asp_mm[:] = 0
+        arc_mm[:] = 0
+        dyn_mm[:] = 0
+    return asp_mm, arc_mm, dyn_mm
+
+
+def load_resume_seen_slots(resume_state_path: Path | None, n_slots: int) -> np.ndarray | None:
+    """#1020 4.4.1: load `seen_slots` from a resume-state .npz; None when no state file exists.
+    Fail-closed on geometry mismatch (a state file from a different store must never be applied).
+    """
+    if resume_state_path is None or not Path(resume_state_path).is_file():
+        return None
+    st = np.load(Path(resume_state_path))
+    seen = np.asarray(st["seen_slots"], dtype=bool)
+    if seen.shape[0] != int(n_slots) or int(st["n_slots"]) != int(n_slots):
+        raise RuntimeError(
+            f"FAIL-CLOSED: resume state geometry mismatch: seen_slots={seen.shape[0]} "
+            f"n_slots={int(st['n_slots'])} vs store n_slots={int(n_slots)}"
+        )
+    return seen
+
+
+def save_resume_state(
+    resume_state_path: Path,
+    seen_slots: np.ndarray,
+    *,
+    n_slots: int,
+    slot_offset: int,
+) -> None:
+    """#1020 4.4.1: atomically persist streaming resume state (seen_slots + store geometry)."""
+    p = Path(resume_state_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.parent / (p.name + ".tmp.npz")
+    np.savez(
+        tmp,
+        seen_slots=np.asarray(seen_slots, dtype=bool),
+        n_slots=np.int64(n_slots),
+        slot_offset=np.int64(slot_offset),
+    )
+    tmp.replace(p)
+
+
 def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     t0 = time.monotonic()
     out_root = Path(args.out_dir)
@@ -1133,26 +1195,40 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     lake_manifest = str(getattr(args, "lake_manifest", "") or "").strip()
     lake_tracks: list[dict[str, Any]] = []
     index_mode = "legacy_catalog_mega"
+    # #1020 section 4.4.1: streaming append/resume glue (per-tar slices into one global store)
+    slot_offset = max(0, int(getattr(args, "slot_offset", 0) or 0))
+    total_slots_arg = max(0, int(getattr(args, "total_slots", 0) or 0))
+    resume_state_raw = str(getattr(args, "resume_state", "") or "").strip()
+    resume_state_path = Path(resume_state_raw) if resume_state_raw else None
+    require_zoov = bool(getattr(args, "require_zero_overlap_verified", False))
 
     if lake_manifest:
         lm_doc = json.loads(Path(lake_manifest).read_text(encoding="utf-8"))
         lm_rep = lm_doc.get("report") or {}
-        if lm_rep.get("zero_overlap_verified") is False:
-            raise RuntimeError(f"FAIL-CLOSED: lake manifest {lake_manifest} has zero_overlap_verified=False")
+        zoov = lm_rep.get("zero_overlap_verified")
+        if zoov is False or (require_zoov and zoov is not True):
+            # G1/G4 fail-closed: explicit False always rejects; with --require-zero-overlap-verified
+            # a MISSING key also rejects (the legacy check only rejected explicit False).
+            raise RuntimeError(f"FAIL-CLOSED: lake manifest {lake_manifest} has zero_overlap_verified={zoov!r}")
         lake_tracks = list(lm_doc.get("tracks") or [])
         if not lake_tracks:
             raise RuntimeError(f"FAIL-CLOSED: lake manifest {lake_manifest} has 0 tracks")
         index_mode = "lake_manifest_full"
-        n_slots = len(lake_tracks)
+        n_slots = total_slots_arg if total_slots_arg > 0 else (slot_offset + len(lake_tracks))
+        if n_slots < slot_offset + len(lake_tracks):
+            raise RuntimeError(
+                f"FAIL-CLOSED: total_slots={n_slots} < slot_offset({slot_offset}) + slice tracks({len(lake_tracks)})"
+            )
         n_aspects_rows = n_slots
         stem_to_slot: dict[str, int] = {}
         member_to_slot: dict[str, int] = {}
-        for slot, trk in enumerate(lake_tracks):
+        for local_slot, trk in enumerate(lake_tracks):
+            gslot = local_slot + slot_offset
             st = str(trk["stem"])
-            stem_to_slot[st] = slot
+            stem_to_slot[st] = gslot
             am = str(trk.get("archive_member") or "")
             if am:
-                member_to_slot[am] = slot
+                member_to_slot[am] = gslot
 
         # Also emit catalog->lake `item_to_slot.npy` when catalog manifest is present (for Stage-3 compatibility)
         cat_man_p = Path(args.catalog_manifest) if getattr(args, "catalog_manifest", "") else None
@@ -1160,12 +1236,21 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
             cat_doc = json.loads(cat_man_p.read_text(encoding="utf-8"))
             cat_tids = [str(x) for x in cat_doc.get("track_ids", [])]
             n_catalog = len(cat_tids)
-            item_to_slot = np.full((n_catalog,), -1, dtype=np.int32)
+            its_path = win_dir / "item_to_slot.npy"
+            if resume_state_path is not None and its_path.is_file():
+                # streaming append mode: merge this slice's join into the existing global map
+                item_to_slot = np.load(its_path).astype(np.int32)
+                if item_to_slot.shape[0] != n_catalog:
+                    raise RuntimeError(
+                        f"FAIL-CLOSED: existing item_to_slot.npy has {item_to_slot.shape[0]} rows != catalog {n_catalog}"
+                    )
+            else:
+                item_to_slot = np.full((n_catalog,), -1, dtype=np.int32)
             for cid, tid in enumerate(cat_tids):
                 sl = stem_to_slot.get(tid)
                 if sl is not None:
                     item_to_slot[cid] = sl
-            np.save(win_dir / "item_to_slot.npy", item_to_slot)
+            np.save(its_path, item_to_slot)
         else:
             n_catalog = n_slots
 
@@ -1179,6 +1264,11 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
     else:
+        if slot_offset > 0 or total_slots_arg > 0 or resume_state_path is not None:
+            raise RuntimeError(
+                "FAIL-CLOSED: --slot-offset/--total-slots/--resume-state require --lake-manifest "
+                "(streaming append mode is only defined for lake-manifest slices)"
+            )
         manifest = json.loads(Path(args.catalog_manifest).read_text(encoding="utf-8"))
         track_ids: list[str] = [str(x) for x in manifest["track_ids"]]
         n_catalog = len(track_ids)
@@ -1230,33 +1320,86 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
             f"Use --window-storage-mode on_the_fly (4.43 GB at 700k) or sharded_u8 on a bounded subset."
         )
 
+    # #1020 4.4.1: streaming append/resume mode. When --resume-state is given and both the state
+    # file and the aspects store already exist, reopen memmaps r+ (no zeroing) and restore
+    # seen_slots so completed slots are skipped; otherwise create fresh w+ stores.
+    append_mode = False
+    seen_slots = np.zeros((n_slots,), dtype=bool)
+    if resume_state_path is not None:
+        if window_storage_mode != "on_the_fly":
+            raise RuntimeError(
+                f"FAIL-CLOSED: --resume-state append mode supports only on_the_fly window storage "
+                f"(got {window_storage_mode}); use per-slice out-dirs + offline concat for other modes"
+            )
+        resumed = load_resume_seen_slots(resume_state_path, n_slots)
+        if resumed is not None and (asp_dir / "aspects.npy").is_file():
+            append_mode = True
+            seen_slots = resumed
+
     # Allocate compact v3_aspects/ memmaps (6,176 B/track = 4.32 GB at 700k)
-    asp_mm = np.lib.format.open_memmap(asp_dir / "aspects.npy", mode="w+", dtype=np.float16, shape=(n_aspects_rows, 8, encoder.cfg.d_aspect))
-    arc_mm = np.lib.format.open_memmap(asp_dir / "arc_tokens.npy", mode="w+", dtype=np.float16, shape=(n_aspects_rows, 4, encoder.cfg.d_aspect))
-    dyn_mm = np.lib.format.open_memmap(asp_dir / "dynamics_16.npy", mode="w+", dtype=np.float16, shape=(n_aspects_rows, 16))
-    asp_mm[:] = 0
-    arc_mm[:] = 0
-    dyn_mm[:] = 0
+    asp_mm, arc_mm, dyn_mm = open_aspect_store_memmaps(
+        asp_dir,
+        n_rows=n_aspects_rows,
+        n_aspects=int(encoder.cfg.n_aspects),
+        d_aspect=int(encoder.cfg.d_aspect),
+        n_arc=int(encoder.cfg.n_arc_tokens),
+        dynamics_dim=int(encoder.cfg.dynamics_dim),
+        append=append_mode,
+    )
 
     # Allocate window store according to `window_storage_mode`
     wf_mm = wa_mm = None
-    wm_mm = np.lib.format.open_memmap(win_dir / "window_mask.npy", mode="w+", dtype=bool, shape=(n_slots, max_windows))
-    wm_mm[:] = False
+    wm_mode = "r+" if append_mode else "w+"
+    wm_mm = np.lib.format.open_memmap(win_dir / "window_mask.npy", mode=wm_mode, dtype=bool, shape=(n_slots, max_windows))
+    if not append_mode:
+        wm_mm[:] = False
     sharded_mms: dict[int, dict[str, Any]] = {}
     otf_entries: list[dict[str, Any]] = [
         {
             "slot": s,
-            "stem": str(lake_tracks[s]["stem"]) if lake_tracks else "",
-            "tar_path": str(lake_tracks[s].get("tar_path", "")) if lake_tracks else "",
-            "archive_member": str(lake_tracks[s].get("archive_member", "")) if lake_tracks else "",
-            "source_prefix": str(lake_tracks[s].get("source_prefix", "")) if lake_tracks else "",
+            "stem": "",
+            "tar_path": "",
+            "archive_member": "",
+            "source_prefix": "",
             "member_offset": -1,
             "member_size": -1,
         }
         for s in range(n_slots)
     ]
+    for local_slot, trk in enumerate(lake_tracks):
+        g = local_slot + slot_offset
+        otf_entries[g] = {
+            "slot": g,
+            "stem": str(trk["stem"]),
+            "tar_path": str(trk.get("tar_path", "")),
+            "archive_member": str(trk.get("archive_member", "")),
+            "source_prefix": str(trk.get("source_prefix", "")),
+            "member_offset": -1,
+            "member_size": -1,
+        }
     otf_offsets = np.full((n_slots,), -1, dtype=np.int64)
     otf_sizes = np.full((n_slots,), -1, dtype=np.int64)
+    if append_mode:
+        # resume: reload previously written on_the_fly index state so earlier slices stay intact
+        prev_off = win_dir / "member_offsets.npy"
+        prev_siz = win_dir / "member_sizes.npy"
+        if prev_off.is_file() and prev_siz.is_file():
+            po = np.load(prev_off)
+            ps = np.load(prev_siz)
+            if po.shape[0] == n_slots and ps.shape[0] == n_slots:
+                otf_offsets = po.astype(np.int64)
+                otf_sizes = ps.astype(np.int64)
+        prev_idx = win_dir / "window_index.json"
+        if prev_idx.is_file():
+            try:
+                prev_entries = json.loads(prev_idx.read_text(encoding="utf-8")).get("entries") or []
+                for e in prev_entries:
+                    if isinstance(e, dict):
+                        s = int(e.get("slot", -1))
+                        if 0 <= s < n_slots:
+                            otf_entries[s] = e
+            except (json.JSONDecodeError, OSError, ValueError):
+                pass
 
     if window_storage_mode == "memmap_fp16":
         wf_mm = np.lib.format.open_memmap(win_dir / "window_feats.npy", mode="w+", dtype=np.float16, shape=(n_slots, max_windows, WINDOW_FEATS_H, WINDOW_FEATS_T))
@@ -1293,7 +1436,6 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     wa_buf = np.zeros((bsz, max_windows, WINDOW_FEATS_T, WINDOW_AUX_C), dtype=np.float32)
     wm_buf = np.zeros((bsz, max_windows), dtype=bool)
     pending_slots: list[int] = []
-    seen_slots = np.zeros((n_slots,), dtype=bool)
     nonfinite_count = 0
     decode_errors = 0
     t_last_log = time.monotonic()
@@ -1557,10 +1699,19 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     }
     (asp_dir / "store_meta.json").write_text(json.dumps(aspect_store_meta, indent=2), encoding="utf-8")
     if lake_tracks:
-        (out_root / "lake_stems.json").write_text(
-            json.dumps({"n_tracks": len(lake_tracks), "stems": [str(t["stem"]) for t in lake_tracks]}, indent=2),
-            encoding="utf-8",
-        )
+        stems_payload = {"n_tracks": len(lake_tracks), "stems": [str(t["stem"]) for t in lake_tracks]}
+        if append_mode and (out_root / "lake_stems.json").is_file():
+            try:
+                prev = json.loads((out_root / "lake_stems.json").read_text(encoding="utf-8"))
+                merged = list(dict.fromkeys((prev.get("stems") or []) + stems_payload["stems"]))
+                stems_payload = {"n_tracks": len(merged), "stems": merged}
+            except (json.JSONDecodeError, OSError):
+                pass
+        (out_root / "lake_stems.json").write_text(json.dumps(stems_payload, indent=2), encoding="utf-8")
+
+    # #1020 4.4.1: persist resume state so the next streaming slice skips completed slots.
+    if resume_state_path is not None:
+        save_resume_state(resume_state_path, seen_slots, n_slots, slot_offset)
 
     covered = int(seen_slots.sum())
     cov_arows = slot_to_aspect_row[seen_slots]
@@ -1583,6 +1734,10 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         "max_windows": max_windows,
         "max_decode_s": max_decode_s,
         "stream_batch_size": stream_batch,
+        "append_mode": bool(append_mode),
+        "slot_offset": int(slot_offset),
+        "total_slots_arg": int(total_slots_arg),
+        "resume_state": str(resume_state_path) if resume_state_path is not None else "",
         "footprint": footprint,
         "step0_taste_direct_cos": round(step0_td_cos, 6),
         "aspect_norm_min": float(asp_norms.min()) if asp_norms.size else 0.0,
@@ -1591,7 +1746,10 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     }
     (out_root / "extract_731_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)
-    if args.max_tars <= 0 and covered < n_slots:
+    # Coverage gate: only a single-shot full run (no slice offset, no total-slots override, no
+    # resume state) must reach 100%; streaming slices legitimately cover only their own range.
+    full_single_shot = slot_offset == 0 and total_slots_arg == 0 and resume_state_path is None
+    if args.max_tars <= 0 and full_single_shot and covered < n_slots:
         raise RuntimeError(f"Incomplete coverage: {covered}/{n_slots}")
     return summary
 
@@ -1635,6 +1793,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pool-cf-temperature", type=float, default=3.0)
     ap.add_argument("--device", type=str, default="auto")
     ap.add_argument("--max-tars", type=int, default=0)
+    ap.add_argument("--slot-offset", type=int, default=0, help="#1020 4.4.1: global slot offset of this lake-manifest slice (streaming append)")
+    ap.add_argument("--total-slots", type=int, default=0, help="#1020 4.4.1: global store size across all slices (0 = slice-local)")
+    ap.add_argument("--resume-state", type=str, default="", help="#1020 4.4.1: path to resume-state npz; enables append/resume mode")
+    ap.add_argument(
+        "--require-zero-overlap-verified",
+        action="store_true",
+        help="G1 fail-closed: reject lake manifests whose zero_overlap_verified key is missing (not just explicit False)",
+    )
     ap.add_argument("--synthetic-smoke", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)

@@ -87,6 +87,7 @@ from eigenrhythm.audio_hstu import (  # noqa: E402
     compute_emb_norm_vs_playcount_corr,
     fuse_item_projection_into_encoder,
     scheduled_maxsim_temp,
+    shuffled_positives_null_control,
 )
 from eigenrhythm.bench.id_validation import validate_integer_ids  # noqa: E402
 from eigenrhythm.bench.v2_inductive_eval import fit_whiten_allow_only  # noqa: E402
@@ -2424,18 +2425,19 @@ class Train731Config:
     logq_proposal: str = "mixture"  # "mixture" (exact deduplicated U_static+uniform) | "unigram"
     n_uniform_negs: int = 256
     lr_schedule: str = "cosine"  # "cosine" | "constant"
-    proto_balance_weight: float = 0.05
-    xuser_unif_weight: float = 0.25
-    q_vicreg_weight: float = 0.50
+    # #1026 P0-3/P0-4: item-blind auxiliaries default to 0.0 (see parse_args comment)
+    proto_balance_weight: float = 0.0
+    xuser_unif_weight: float = 0.0
+    q_vicreg_weight: float = 0.0
     hard_neg_weight: float = 0.25
-    gate_entropy_weight: float = 0.20
+    gate_entropy_weight: float = 0.0
     w_item_norm_reg_weight: float = 0.10
     w_item_id_reg_weight: float = 0.0
     freeze_w_item: bool = False
     init_logit_scale: float = 12.0
     scoring_mode: str = "hybrid_coupled"
     hybrid_centroid_weight_init: float = 0.85
-    aspect_gate_floor: float = 0.55
+    aspect_gate_floor: float = 0.0  # #1026 P0-4 (was 0.55)
     aspect_gate_temp: float = 1.5
     top4_aspect_prior_logit: float = 0.0
     batch_hubness_alpha: float = 0.0
@@ -2443,6 +2445,13 @@ class Train731Config:
     online_ug1k_min_ndcg: float = 0.0
     history_anchor_enabled: bool = True
     in_context_ridge_enabled: bool = True
+    # #1026 P0 knobs (None => AudioHSTUConfig default applies at hstu_cfg construction)
+    history_anchor_res_gate_max: float | None = None   # P0-1 (config default 1.0)
+    history_anchor_res_gate_init: float | None = None  # P0-1 (config default 0.5)
+    dropout: float | None = None                        # AudioHSTU dropout (config default 0.0)
+    in_context_ridge_chunk_l: int | None = None         # P0-2 chunked Gram block (config default 512)
+    allow_pop_prior_zero: bool = False                 # P0-6 recorded locked-profile exception
+    mask_same_artist_negatives: bool = True            # P0-7 train-loss negative spectrum
     maxsim_temp_start: float = 0.15
     maxsim_temp_end: float = 0.08
     audio_catalog_mix_prob: float = 0.0  # Stage-2 coverage: >0 samples full audio catalog (~700k tracks)
@@ -2461,6 +2470,7 @@ def validate_v6e1_locked_profile(
     *,
     allow_synthetic_smoke: bool = False,
     online_ug1k_npz: str | Path | None = None,
+    allow_pop_prior_zero: bool = False,
 ) -> None:
     """Fail-closed validation for `--v6e1-locked-profile` (Killer #10 / Locked Profile + B4)."""
     violations: list[str] = []
@@ -2469,7 +2479,25 @@ def validate_v6e1_locked_profile(
     if not bool(cfg.corrected_logq):
         violations.append("--corrected-logq must be enabled")
     if abs(float(cfg.pop_prior_alpha) - 0.50) > 1e-6:
-        violations.append(f"--pop-prior-alpha must be 0.50 (got {cfg.pop_prior_alpha})")
+        if bool(allow_pop_prior_zero) and abs(float(cfg.pop_prior_alpha)) <= 1e-6:
+            # #1026 P0-6 recorded exception (explicit opt-in, never silent): training on s + 0.5 log P
+            # while inferring on s is a systematic train/inference spectrum mismatch, so the
+            # generational run trains on s and infers on s with the prior fully removed.
+            print(
+                "[train_731_v6e1] RECORDED EXCEPTION (#1026 P0-6): --allow-pop-prior-zero permits "
+                "--pop-prior-alpha 0.0 under --v6e1-locked-profile (pop prior removed at both train "
+                "and inference; logged here and in the run config for auditability).",
+                flush=True,
+            )
+        else:
+            violations.append(f"--pop-prior-alpha must be 0.50 (got {cfg.pop_prior_alpha})")
+    if int(cfg.save_every) <= 0:
+        # Run-plan 4.4.4: --save-every <= 0 silently disables best-checkpoint writes AND wall-clock
+        # Drive backups; forbidden outside smoke tests, so fail closed under the locked profile.
+        violations.append(
+            f"--save-every must be > 0 under --v6e1-locked-profile (got {cfg.save_every}; "
+            "<= 0 silently disables best-checkpoint writes and wall-clock Drive backups)"
+        )
     if float(cfg.top4_aspect_prior_logit) <= 0.0:
         violations.append(f"--top4-aspect-prior must be > 0 (got {cfg.top4_aspect_prior_logit})")
     if float(cfg.batch_hubness_alpha) <= 0.0:
@@ -3484,6 +3512,8 @@ def run_phase1_hstu_step(
     log_q_live: torch.Tensor | None = None,
     log_p_prior_live: torch.Tensor | None = None,
     uniformity_weight: float = 0.05,
+    uniformity_var_weight: float = 0.05,  # 4.4.5: was ignored in hstu_only (folded into uniformity_weight)
+    mean_norm_weight: float = 1.0,       # 4.4.5: was dropped entirely in hstu_only
     cross_aspect_decorr_weight: float = 0.05,
     w_item_norm_reg_weight: float = 0.0,
     w_item_id_reg_weight: float = 0.0,
@@ -3626,14 +3656,22 @@ def run_phase1_hstu_step(
     reg_loss = loss_hstu.total.new_zeros((), dtype=torch.float32)
     if hstu.item_aspect_proj.requires_grad and (
         float(uniformity_weight) > 0.0
+        or float(uniformity_var_weight) > 0.0
         or float(cross_aspect_decorr_weight) > 0.0
         or float(w_item_norm_reg_weight) > 0.0
         or float(w_item_id_reg_weight) > 0.0
     ):
         proj_bank = hstu.project_item_aspects(bank_feats.aspects, pure_audio_only=pure_audio_only)
-        if float(uniformity_weight) > 0.0:
-            c_l, v_l = compute_aspect_uniformity_loss(proj_bank, valid_mask=u_vm, include_taste_direct=(not pure_audio_only))
-            reg_loss = reg_loss + float(uniformity_weight) * (c_l + v_l)
+        if float(uniformity_weight) > 0.0 or float(uniformity_var_weight) > 0.0:
+            # Run-plan 4.4.5 fix: honor the configured cov/var split and mean_norm_weight instead of
+            # folding both terms into uniformity_weight and silently dropping mean_norm_weight.
+            c_l, v_l = compute_aspect_uniformity_loss(
+                proj_bank,
+                valid_mask=u_vm,
+                mean_norm_weight=float(mean_norm_weight),
+                include_taste_direct=(not pure_audio_only),
+            )
+            reg_loss = reg_loss + float(uniformity_weight) * c_l + float(uniformity_var_weight) * v_l
         if float(cross_aspect_decorr_weight) > 0.0:
             d_l = compute_cross_aspect_decorrelation_loss(proj_bank, valid_mask=u_vm, include_taste_direct=(not pure_audio_only))
             reg_loss = reg_loss + float(cross_aspect_decorr_weight) * d_l
@@ -4343,6 +4381,81 @@ def _advise_mmap_dontneed(arr: Any) -> None:
         pass
 
 
+def _ndcg_at_k_from_logits(
+    logits: np.ndarray,
+    pos_mask: np.ndarray,
+    cand_mask: np.ndarray | None = None,
+    *,
+    k: int = 20,
+) -> float:
+    """Mean ndcg@k over rows with >= 1 positive, ranking valid candidates by logit desc.
+
+    #1026 P0-5: `val_ndcg@20` on the same pool as the val loss, so checkpoint selection can use a
+    ranking metric instead of the quality-inverted `val_loss_total` / `val_loss_infonce`.
+    """
+    lg = np.asarray(logits, dtype=np.float64)
+    pm = np.asarray(pos_mask, dtype=bool)
+    cm = np.ones_like(pm) if cand_mask is None else np.asarray(cand_mask, dtype=bool)
+    pm = pm & cm
+    vals: list[float] = []
+    for i in range(lg.shape[0]):
+        n_pos = int(pm[i].sum())
+        if n_pos == 0 or not bool(cm[i].any()):
+            continue
+        scores = np.where(cm[i], lg[i], -np.inf)
+        order = np.argsort(-scores, kind="stable")
+        ranked_pos = pm[i][order][:k].astype(np.float64)
+        discounts = 1.0 / np.log2(np.arange(2, ranked_pos.size + 2))
+        dcg = float((ranked_pos * discounts).sum())
+        n_ideal = min(n_pos, k)
+        ideal = np.ones(n_ideal, dtype=np.float64)
+        idcg = float((ideal * (1.0 / np.log2(np.arange(2, n_ideal + 2)))).sum())
+        vals.append(dcg / idcg if idcg > 0.0 else 0.0)
+    return float(np.mean(vals)) if vals else 0.0
+
+
+def shuffled_positives_null_metrics(
+    scores: np.ndarray,
+    pools: list[np.ndarray],
+    targets: list[set[int]],
+    *,
+    arts: np.ndarray,
+    seed: int = 1233,
+    top_k: int = 20,
+) -> dict[str, float]:
+    """#1026 P0-5 shuffled-positives null control for the online ug1k gate.
+
+    Replaces each user's positive targets with an equal number of uniformly sampled pool items
+    (seeded) and recomputes ndcg@20 / roc_auc through the SAME ranking code paths
+    (`fast_rank_subset_artist_capped` / `extended_rank_metrics` / `fast_roc_auc`). A healthy eval
+    pipeline must produce null auc ~ 0.50 and null ndcg ~ 0; a null auc far from 0.50 means the
+    gate itself is leaking or degenerate, independent of model quality.
+    """
+    from eigenrhythm.bench.fast_eval import fast_rank_subset_artist_capped
+    from eigenrhythm.bench.underground_1k.evaluate import extended_rank_metrics, fast_roc_auc
+
+    rng = np.random.default_rng(int(seed))
+    sc_all = np.asarray(scores, dtype=np.float32)
+    nd_all: list[float] = []
+    auc_all: list[float] = []
+    for i in range(len(pools)):
+        pool = np.asarray(pools[i], dtype=np.int64)
+        n_t = len(targets[i])
+        if pool.size == 0 or n_t == 0:
+            continue
+        sc_u = sc_all[i]
+        k = min(n_t, int(pool.size))
+        null_tgts = {int(x) for x in rng.choice(pool, size=k, replace=False)}
+        top = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=top_k, max_per_artist=None)
+        nd_all.append(float(extended_rank_metrics(top, null_tgts)["ndcg@20"]))
+        pos_m = np.isin(pool, np.fromiter(null_tgts, dtype=np.int64, count=len(null_tgts)))
+        auc_all.append(float(fast_roc_auc(sc_u[pool], pos_m)))
+    return {
+        "null_ndcg@20": float(np.mean(nd_all)) if nd_all else 0.0,
+        "null_roc_auc": float(np.mean(auc_all)) if auc_all else 0.5,
+    }
+
+
 class OnlineUG1kEvaluator:
     """Fast zero-leakage 128-user `ug1k` retrieval & collapse gate (`final_test` STRICTLY untouched!).
 
@@ -4389,6 +4502,7 @@ class OnlineUG1kEvaluator:
         self.npz_provenance_keys: dict[str, str] = {}
         self.bundle_content_sha256: str | None = None
         self.bundle_format: str = "legacy_npz"
+        self._null_seed = int(seed)  # #1026 P0-5 shuffled-positives null-control seed
         self._bank_windows: dict[str, np.ndarray] | None = None
 
         bundle_path = Path(v3_ug1k_npz)
@@ -5116,6 +5230,8 @@ class OnlineUG1kEvaluator:
             return {
                 "ug1k_cold_ndcg@20": 0.0,
                 "ug1k_roc_auc": 0.5,
+                "ug1k_null_shuffled_auc": 0.5,
+                "ug1k_null_shuffled_ndcg@20": 0.0,
                 "ug1k_cov@20_pct": 0.0,
                 "ug1k_xuser_score_corr": 1.0,
                 "ug1k_g_u_eff": 0.0,
@@ -5138,6 +5254,11 @@ class OnlineUG1kEvaluator:
             cov_set.update(int(x) for x in top[:20])
             pos_m = np.isin(pool, np.fromiter(tgts, dtype=np.int64, count=len(tgts)))
             auc_all.append(float(self._fast_roc_auc(sc_u[pool], pos_m)))
+
+        # #1026 P0-5: shuffled-positives null control on the SAME scores/pool (healthy pipeline => auc ~ 0.50)
+        null_m = shuffled_positives_null_metrics(
+            scores, self.pools, self.targets, arts=self.arts, seed=int(self._null_seed) + 777
+        )
 
         geom = compute_hstu_geometry_diagnostics(
             torch.cat(q_pos_list, dim=0),
@@ -5163,6 +5284,8 @@ class OnlineUG1kEvaluator:
             "ug1k_cold_ndcg@20": round(mean_ndcg, 5),
             "ug1k_beats_774_inductive": 1.0 if mean_ndcg > 0.15956 else 0.0,
             "ug1k_roc_auc": round(float(np.mean(auc_all)), 5),
+            "ug1k_null_shuffled_auc": round(null_m["null_roc_auc"], 5),
+            "ug1k_null_shuffled_ndcg@20": round(null_m["null_ndcg@20"], 5),
             "ug1k_cov@20_pct": round(100.0 * len(cov_set) / float(N), 3),
             "ug1k_xuser_score_corr": round(xcorr, 4),
             "ug1k_xuser_qmean_cos": round(xuser_q, 4),
@@ -5216,6 +5339,7 @@ def run_mega_training(
             cfg,
             allow_synthetic_smoke=bool(allow_synthetic_smoke),
             online_ug1k_npz=online_ug1k_npz,
+            allow_pop_prior_zero=bool(cfg.allow_pop_prior_zero),
         )
     eff_halt_on_collapse = bool(cfg.halt_on_collapse) if halt_on_collapse is None else bool(halt_on_collapse)
 
@@ -5253,6 +5377,17 @@ def run_mega_training(
             raise RuntimeError(f"FAIL-CLOSED: --init-encoder-ckpt {init_encoder_ckpt} missing 'encoder_state'")
         ep_preloaded = ep_obj
 
+    # #1026 P0 knobs: explicit CLI/config overrides on top of AudioHSTUConfig defaults
+    hstu_p0_overrides: dict[str, Any] = {}
+    if cfg.history_anchor_res_gate_max is not None:
+        hstu_p0_overrides["history_anchor_res_gate_max"] = float(cfg.history_anchor_res_gate_max)
+    if cfg.history_anchor_res_gate_init is not None:
+        hstu_p0_overrides["history_anchor_res_gate_init"] = float(cfg.history_anchor_res_gate_init)
+    if cfg.dropout is not None:
+        hstu_p0_overrides["dropout"] = float(cfg.dropout)
+    if cfg.in_context_ridge_chunk_l is not None:
+        hstu_p0_overrides["in_context_ridge_chunk_l"] = int(cfg.in_context_ridge_chunk_l)
+
     if cfg.preset == "base":
         enc_cfg = (
             EncoderV3Config.from_622b_warmstart(
@@ -5281,6 +5416,7 @@ def run_mega_training(
             maxsim_temp=cfg.maxsim_temp_start,
             maxsim_temp_start=cfg.maxsim_temp_start,
             maxsim_temp_end=cfg.maxsim_temp_end,
+            **hstu_p0_overrides,
         )
     else:
         enc_cfg = EncoderV3Config.tiny(
@@ -5301,6 +5437,7 @@ def run_mega_training(
             maxsim_temp=cfg.maxsim_temp_start,
             maxsim_temp_start=cfg.maxsim_temp_start,
             maxsim_temp_end=cfg.maxsim_temp_end,
+            **hstu_p0_overrides,
         )
 
     if rc_preloaded is not None:
@@ -5329,6 +5466,7 @@ def run_mega_training(
                 cfg,
                 allow_synthetic_smoke=bool(allow_synthetic_smoke),
                 online_ug1k_npz=online_ug1k_npz,
+                allow_pop_prior_zero=bool(cfg.allow_pop_prior_zero),
             )
         if isinstance(rc_preloaded.get("encoder_cfg"), dict):
             gc_flag = enc_cfg.grad_checkpoint
@@ -5386,6 +5524,7 @@ def run_mega_training(
                 gate_entropy_weight=float(cfg.gate_entropy_weight),
                 batch_hubness_alpha=float(cfg.batch_hubness_alpha),
                 batch_hubness_beta=float(cfg.batch_hubness_beta),
+                mask_same_artist_negatives=bool(cfg.mask_same_artist_negatives),  # #1026 P0-7
             )
         )
         moco = MoCoAspectQueue(
@@ -5753,6 +5892,7 @@ def run_mega_training(
 
     best_val_loss = float("inf")
     best_online_score = -1.0
+    best_val_ndcg = -1.0  # #1026 P0-5: val_ndcg@20 replaces val_loss for best-ckpt selection
     if resume_path and "rc" in locals() and isinstance(rc, dict):
         if rc.get("best_val_loss") is not None:
             best_val_loss = float(rc["best_val_loss"])
@@ -5778,6 +5918,11 @@ def run_mega_training(
                     disk_os = best_disk["metrics"].get("ug1k_cold_ndcg@20")
                 if disk_os is not None and math.isfinite(float(disk_os)):
                     best_online_score = max(best_online_score, float(disk_os))
+                disk_vn = best_disk.get("best_val_ndcg")
+                if disk_vn is None and isinstance(best_disk.get("metrics"), dict):
+                    disk_vn = best_disk["metrics"].get("val_ndcg@20")
+                if disk_vn is not None and math.isfinite(float(disk_vn)):
+                    best_val_ndcg = max(best_val_ndcg, float(disk_vn))
 
     use_logq_mixture = str(cfg.logq_proposal) == "mixture"
     online_eval: OnlineUG1kEvaluator | None = None
@@ -5899,6 +6044,8 @@ def run_mega_training(
         )
         tot_loss = 0.0
         tot_nce = 0.0
+        tot_nce_null = 0.0
+        tot_ndcg = 0.0
         n_v = max(1, int(val_batches))
         with torch.no_grad():
             for _ in range(n_v):
@@ -6035,16 +6182,47 @@ def run_mega_training(
                         sim_pm=v_out["sim_pm"],
                         g_u=v_out["g_u"],
                     )
+                # #1026 P0-5: batch-internal null control (same loss, shuffled positives) plus
+                # val_ndcg@20 on the same pool, so the quality-inverted val_loss never picks ckpts.
+                v_pos_null, v_pos_w_null = shuffled_positives_null_control(
+                    v_pos_mask, v_pos_w, seed=int(cfg.seed) + 777
+                )
+                with amp_ctx_v:
+                    v_loss_null = loss_fn(
+                        v_out["logits"],
+                        v_pos_null,
+                        cand_mask=v_cmask,
+                        pos_weights=v_pos_w_null,
+                        oad_neg_mask=v_oad,
+                        skip_neg_mask=v_skip,
+                        log_q_cand=v_log_q,
+                        log_p_prior=v_log_p_prior,
+                        q_pos=v_out["q_pos"],
+                        sim_pm=v_out["sim_pm"],
+                        g_u=v_out["g_u"],
+                    )
                 if is_xla:
                     xla_sync(wait=True)
                 elif is_tpu:
                     tpu_sync(wait=True)
                 tot_loss += float(v_loss.total.detach().cpu().item())
                 tot_nce += float(v_loss.infonce.detach().cpu().item())
+                tot_nce_null += float(v_loss_null.infonce.detach().cpu().item())
+                tot_ndcg += _ndcg_at_k_from_logits(
+                    v_out["logits"].detach().float().cpu().numpy(),
+                    v_pos_mask.detach().cpu().numpy(),
+                    v_cmask.detach().cpu().numpy(),
+                    k=20,
+                )
         hstu.train(was_hstu_train)
         if encoder is not None:
             encoder.train(was_enc_train)
-        return {"val_loss_total": tot_loss / n_v, "val_loss_infonce": tot_nce / n_v}
+        return {
+            "val_loss_total": tot_loss / n_v,
+            "val_loss_infonce": tot_nce / n_v,
+            "val_loss_infonce_null": tot_nce_null / n_v,
+            "val_ndcg@20": tot_ndcg / n_v,
+        }
 
     val_history: list[dict[str, Any]] = []
     t_window_start = time.monotonic()
@@ -6223,6 +6401,8 @@ def run_mega_training(
                         log_q_live=log_q_live,
                         log_p_prior_live=log_p_prior_live,
                         uniformity_weight=cfg.uniformity_cov_weight,
+                        uniformity_var_weight=cfg.uniformity_var_weight,
+                        mean_norm_weight=cfg.mean_norm_weight,
                         cross_aspect_decorr_weight=cfg.cross_aspect_decorr_weight,
                         w_item_norm_reg_weight=cfg.w_item_norm_reg_weight,
                         w_item_id_reg_weight=cfg.w_item_id_reg_weight,
@@ -6394,7 +6574,10 @@ def run_mega_training(
                     last_metrics.update(val_m)
                     print(
                         f"[train_731_v6e1] val step={step} val_loss_total={val_m['val_loss_total']:.4f} "
-                        f"val_loss_infonce={val_m['val_loss_infonce']:.4f}",
+                        f"val_loss_infonce={val_m['val_loss_infonce']:.4f} "
+                        f"val_loss_infonce_null={val_m.get('val_loss_infonce_null', float('nan')):.4f} "
+                        f"val_ndcg@20={val_m.get('val_ndcg@20', 0.0):.5f}"
+                        " (P0-5: val_loss is quality-inverted; selection uses online ndcg / val_ndcg@20 only)",
                         flush=True,
                     )
                 online_m: dict[str, float] = {}
@@ -6450,16 +6633,23 @@ def run_mega_training(
                     print(f"[train_731_v6e1] HALTING TRAINING CLEANLY: {halted_reason}", flush=True)
                     break
 
-                # Killer #7: Compute is_best and update best_online_score / best_val_loss BEFORE building
+                # Killer #7: Compute is_best and update best_online_score / best_val_ndcg BEFORE building
                 # ckpt_731_latest.pt payload so resume NEVER overwrites a better ckpt_731_best.pt!
                 if online_m:
                     is_best = (online_m["collapse_guard_pass"] >= 0.5) and (online_m["ug1k_cold_ndcg@20"] > best_online_score)
                     if is_best:
                         best_online_score = float(online_m["ug1k_cold_ndcg@20"])
                 else:
-                    is_best = (bool(val_m) and val_m["val_loss_total"] < best_val_loss) or (not val_m and step == int(cfg.steps))
+                    # #1026 P0-5: val_loss_total / val_loss_infonce are quality-inverted (pearson
+                    # +0.82/+0.70 with cold_ndcg@20 over #835's 20 checkpoints) and pool-dependent,
+                    # so they NEVER pick checkpoints. Fall back to val_ndcg@20 on the same pool;
+                    # with no ranking metric at all, keep only the final step.
+                    val_ndcg = float(val_m.get("val_ndcg@20", 0.0)) if val_m else 0.0
+                    is_best = (bool(val_m) and val_ndcg > best_val_ndcg) or (not val_m and step == int(cfg.steps))
                     if is_best and val_m:
-                        best_val_loss = float(val_m["val_loss_total"])
+                        best_val_ndcg = val_ndcg
+                    if val_m:
+                        best_val_loss = min(best_val_loss, float(val_m["val_loss_total"]))  # logging only, never selection
 
                 if (not save_every_disabled) and (do_save or do_wall_drive_backup or is_best):
                     rng_state_payload: dict[str, Any] = {
@@ -6482,6 +6672,7 @@ def run_mega_training(
                         "data_hashes": dict(data_hashes),
                         "metrics": last_metrics,
                         "best_val_loss": None if best_val_loss == float("inf") else best_val_loss,
+                        "best_val_ndcg": None if best_val_ndcg < 0.0 else best_val_ndcg,
                         "best_online_score": None if best_online_score < 0.0 else best_online_score,
                         "tier_counts": {str(k): int(v) for k, v in tier_counts.items()},
                     }
@@ -6632,11 +6823,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--uniformity-cov-weight", type=float, default=None, help="Aspect uniformity cov weight (default 2.0 in joint_cotrain, 0.05 otherwise)")
     p.add_argument("--uniformity-var-weight", type=float, default=None, help="Aspect uniformity var weight (default 0.30 in joint_cotrain, 0.05 otherwise)")
     p.add_argument("--mean-norm-weight", type=float, default=5.0, help="Post-agg_net aspect mean-centering penalty weight (>= 5.0 anti-drift)")
-    p.add_argument("--proto-balance-weight", type=float, default=0.05)
-    p.add_argument("--xuser-unif-weight", type=float, default=0.25)
-    p.add_argument("--q-vicreg-weight", type=float, default=0.50)
+    # #1026 P0-3/P0-4: item-blind query-spreading auxiliaries default to 0.0 (measured pure drift on
+    # #835: the item cloud is provably un-collapsed, asp_cos 0.0527 / live_pr 100+, so these
+    # regularizers only random-walk the query side away from its good init, -94 bps over 5k steps).
+    p.add_argument("--proto-balance-weight", type=float, default=0.0)
+    p.add_argument("--xuser-unif-weight", type=float, default=0.0)
+    p.add_argument("--q-vicreg-weight", type=float, default=0.0)
     p.add_argument("--hard-neg-weight", type=float, default=0.25)
-    p.add_argument("--gate-entropy-weight", type=float, default=0.20)
+    p.add_argument("--gate-entropy-weight", type=float, default=0.0)
     p.add_argument("--w-item-norm-reg-weight", type=float, default=0.10)
     p.add_argument("--w-item-id-reg-weight", type=float, default=0.0)
     p.add_argument("--freeze-w-item", action="store_true", default=None, help="Freeze W_item_a = I (default True in joint_cotrain)")
@@ -6644,10 +6838,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--init-logit-scale", type=float, default=12.0)
     p.add_argument("--scoring-mode", choices=("aspect_maxsim", "coupled_maxsim", "hybrid_coupled"), default="hybrid_coupled")
     p.add_argument("--hybrid-centroid-weight-init", type=float, default=0.85)
-    p.add_argument("--aspect-gate-floor", type=float, default=0.55)
+    # #1026 P0-4: gate floor 0.0 (was 0.55, forcing g_u near-uniform; measured Spearman 0.9982 vs uniform)
+    p.add_argument("--aspect-gate-floor", type=float, default=0.0)
     p.add_argument("--aspect-gate-temp", type=float, default=1.5)
     p.add_argument("--no-history-anchor", action="store_true")
     p.add_argument("--no-in-context-ridge", action="store_true")
+    # #1026 P0 knobs (default None => AudioHSTUConfig default applies)
+    p.add_argument("--history-anchor-res-gate-max", type=float, default=None, help="P0-1: un-mute transformer residual cap (config default 1.0, was 0.30)")
+    p.add_argument("--history-anchor-res-gate-init", type=float, default=None, help="P0-1: transformer residual gate init (config default 0.5, was 0.10)")
+    p.add_argument("--dropout", type=float, default=None, help="AudioHSTU dropout (config default 0.0; no CLI existed before #1026)")
+    p.add_argument("--weight-decay", type=float, default=None, help="Optimizer weight decay (default 0.02; raw_*/gate/logit/bias/norm/alpha/beta/margin/temperature names excluded)")
+    p.add_argument("--in-context-ridge-chunk-l", type=int, default=None, help="P0-2: chunked Gram/dedup L-block for l_slow > block (config default 512; 0 disables chunking)")
+    p.add_argument("--allow-pop-prior-zero", action="store_true", help="P0-6 recorded exception: permit --pop-prior-alpha 0.0 under --v6e1-locked-profile (train/inference spectrum match)")
+    p.add_argument("--no-mask-same-artist-negatives", action="store_true", help="P0-7: stop masking same-artist negatives in the train loss (match the inference negative spectrum)")
     p.add_argument("--maxsim-temp-start", type=float, default=0.15)
     p.add_argument("--maxsim-temp-end", type=float, default=0.08)
     p.add_argument("--online-ug1k-npz", type=str, default="", help="Cached online_ug1k_bundle/ mmap dir (preferred) or small legacy .npz for 128-user zero-leakage gate")
@@ -6717,6 +6920,7 @@ def main(argv: list[str] | None = None) -> int:
         lr_new_heads=float(args.lr_new_heads),
         lr_hstu=eff_lr_hstu,
         lr_schedule=str(args.lr_schedule),
+        weight_decay=(float(args.weight_decay) if args.weight_decay is not None else 0.02),
         uniformity_cov_weight=eff_unif_cov,
         uniformity_var_weight=eff_unif_var,
         mean_norm_weight=float(args.mean_norm_weight),
@@ -6739,6 +6943,12 @@ def main(argv: list[str] | None = None) -> int:
         online_ug1k_min_ndcg=float(args.online_ug1k_min_ndcg),
         history_anchor_enabled=(not bool(args.no_history_anchor)),
         in_context_ridge_enabled=(not bool(args.no_in_context_ridge)),
+        history_anchor_res_gate_max=(float(args.history_anchor_res_gate_max) if args.history_anchor_res_gate_max is not None else None),
+        history_anchor_res_gate_init=(float(args.history_anchor_res_gate_init) if args.history_anchor_res_gate_init is not None else None),
+        dropout=(float(args.dropout) if args.dropout is not None else None),
+        in_context_ridge_chunk_l=(int(args.in_context_ridge_chunk_l) if args.in_context_ridge_chunk_l is not None else None),
+        allow_pop_prior_zero=bool(args.allow_pop_prior_zero),
+        mask_same_artist_negatives=(not bool(args.no_mask_same_artist_negatives)),
         maxsim_temp_start=float(args.maxsim_temp_start),
         maxsim_temp_end=float(args.maxsim_temp_end),
         audio_catalog_mix_prob=float(args.audio_catalog_mix_prob),

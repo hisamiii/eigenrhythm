@@ -1749,13 +1749,51 @@ class AudioHSTUColBERT(nn.Module):
                         sm_asp_f = sm_asp.float()
                         sm_w_f = sm_w.float()
                         L_u = sm_vm.float().sum(dim=-1)  # (B,) valid unique slow history count
+                        # #1026 P0-2: memory-bounded chunked ridge for full-history l_slow (e.g. 4096).
+                        # When L_slow > in_context_ridge_chunk_l > 0, pad L to a static multiple of the
+                        # block size (padded slots are invalid + zero-weight => exactly neutral) and
+                        # accumulate the dedup similarity and the Gram/RHS in L-blocks, bounding peak
+                        # memory to O(B * chunk_l * (M*Da + L)) instead of naive O(B * L^2 + B * M * L * Da).
+                        # L_u / sm_w_sum are computed BEFORE padding, so invalid pad slots never count.
+                        chunk_l = int(self.cfg.in_context_ridge_chunk_l)
+                        L_slow = int(sm_asp_f.shape[1])
+                        use_chunked_ridge = chunk_l > 0 and L_slow > chunk_l
+                        if use_chunked_ridge:
+                            n_blocks = (L_slow + chunk_l - 1) // chunk_l
+                            L_pad = n_blocks * chunk_l
+                            if L_pad > L_slow:
+                                pad_l = L_pad - L_slow
+                                sm_asp_f = torch.cat([sm_asp_f, sm_asp_f.new_zeros((B, pad_l, *sm_asp_f.shape[2:]))], dim=1)
+                                sm_w_f = torch.cat([sm_w_f, sm_w_f.new_zeros((B, pad_l))], dim=1)
+                                sm_vm = torch.cat([sm_vm, torch.zeros((B, pad_l), device=sm_vm.device, dtype=torch.bool)], dim=1)
                         # Pure-audio redundancy de-duplication over user's own history (zero artist_id!)
                         dedup_a = float(self.cfg.in_context_ridge_dedup_alpha)
                         if dedup_a > 0.0:
-                            h_flat = _safe_l2_normalize(sm_asp_f.reshape(B, sm_asp_f.shape[1], -1), dim=-1)
-                            sim_hh = torch.bmm(h_flat, h_flat.transpose(1, 2))
-                            n_sim = (F.relu(sim_hh - 0.30) * sm_vm.float().unsqueeze(1)).sum(dim=-1).clamp_min(1.0)
-                            sm_w_eff = sm_w_f / n_sim.pow(dedup_a)
+                            if use_chunked_ridge:
+                                # Blocked dedup over (query-block x key-block) tiles so the (B, L, L)
+                                # similarity matrix is never materialized. Row-wise L2 normalization is
+                                # block-invariant, so per-block _safe_l2_normalize matches the naive path.
+                                L_cur = int(sm_asp_f.shape[1])
+                                h_blocks = [
+                                    _safe_l2_normalize(sm_asp_f[:, b0:b0 + chunk_l].reshape(B, chunk_l, -1), dim=-1)
+                                    for b0 in range(0, L_cur, chunk_l)
+                                ]
+                                vm_f = sm_vm.float()
+                                n_sim_blocks: list[torch.Tensor] = []
+                                for qi, h_q in enumerate(h_blocks):
+                                    acc = sm_asp_f.new_zeros((B, int(h_q.shape[1])))
+                                    for ki, h_k in enumerate(h_blocks):
+                                        k0 = ki * chunk_l
+                                        sim_blk = torch.bmm(h_q, h_k.transpose(1, 2))  # (B, chunk_l, chunk_l)
+                                        acc = acc + (F.relu(sim_blk - 0.30) * vm_f[:, k0:k0 + int(h_k.shape[1])].unsqueeze(1)).sum(dim=-1)
+                                    n_sim_blocks.append(acc)
+                                n_sim = torch.cat(n_sim_blocks, dim=1).clamp_min(1.0)
+                                sm_w_eff = sm_w_f / n_sim.pow(dedup_a)
+                            else:
+                                h_flat = _safe_l2_normalize(sm_asp_f.reshape(B, sm_asp_f.shape[1], -1), dim=-1)
+                                sim_hh = torch.bmm(h_flat, h_flat.transpose(1, 2))
+                                n_sim = (F.relu(sim_hh - 0.30) * sm_vm.float().unsqueeze(1)).sum(dim=-1).clamp_min(1.0)
+                                sm_w_eff = sm_w_f / n_sim.pow(dedup_a)
                         else:
                             sm_w_eff = sm_w_f
                         use_bilevel_scale = (
@@ -1783,11 +1821,30 @@ class AudioHSTUColBERT(nn.Module):
                         else:
                             s_a = sm_asp_f.new_ones((1, 1, M_r, Da_r))
                         s_bm = s_a.permute(0, 2, 1, 3)  # (1, M_r, 1, Da_r)
-                        # Native BLAS/MXU batched matmul: (B, M_r, Da_r, L) @ (B, M_r, L, Da_r) -> (B, M_r, Da_r, Da_r)
-                        h_bml = sm_asp_f.permute(0, 2, 1, 3) * s_bm  # (B, M_r, L_slow, Da_r)
-                        hw_bml = h_bml * sm_w_eff[:, None, :, None]
-                        A_raw = torch.matmul(hw_bml.transpose(-2, -1), h_bml)
-                        rhs_r = hw_bml.sum(dim=2).unsqueeze(-1)
+                        if use_chunked_ridge:
+                            # Blocked Gram/RHS accumulation over L. Partial block matmuls stay fp32
+                            # (BLAS/MXU path) and are summed in fp64, so the only difference vs the
+                            # naive full-L matmul is fp32 summation order INSIDE each block matmul.
+                            L_cur = int(sm_asp_f.shape[1])
+                            A_acc: torch.Tensor | None = None
+                            rhs_acc: torch.Tensor | None = None
+                            for b0 in range(0, L_cur, chunk_l):
+                                b1 = min(b0 + chunk_l, L_cur)
+                                h_blk = sm_asp_f[:, b0:b1].permute(0, 2, 1, 3) * s_bm  # (B, M_r, blk, Da_r)
+                                hw_blk = h_blk * sm_w_eff[:, None, b0:b1, None]
+                                A_blk = torch.matmul(hw_blk.transpose(-2, -1), h_blk).double()
+                                rhs_blk = hw_blk.sum(dim=2).unsqueeze(-1).double()
+                                A_acc = A_blk if A_acc is None else A_acc + A_blk
+                                rhs_acc = rhs_blk if rhs_acc is None else rhs_acc + rhs_blk
+                            assert A_acc is not None and rhs_acc is not None
+                            A_raw = A_acc.float()
+                            rhs_r = rhs_acc.float()
+                        else:
+                            # Native BLAS/MXU batched matmul: (B, M_r, Da_r, L) @ (B, M_r, L, Da_r) -> (B, M_r, Da_r, Da_r)
+                            h_bml = sm_asp_f.permute(0, 2, 1, 3) * s_bm  # (B, M_r, L_slow, Da_r)
+                            hw_bml = h_bml * sm_w_eff[:, None, :, None]
+                            A_raw = torch.matmul(hw_bml.transpose(-2, -1), h_bml)
+                            rhs_r = hw_bml.sum(dim=2).unsqueeze(-1)
 
                         # 1. Missing catalog background Gram `(bg_a * L_u) * G_all` (unified_v3.py:760)
                         if self.raw_ridge_bg is not None:

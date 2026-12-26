@@ -57,13 +57,20 @@ class AudioHSTUConfig:
     maxsim_temp_end: float = 0.03
 
     # Anti-collapse query anchoring, in-context Ridge, aspect-gate floor, and coherent scoring (#731 collapse fix)
+    # #1026 P0-1: res gate un-muted (was capped at 0.30 = 23% of query weight; measured Spearman 0.9749
+    # even at the cap, i.e. the 49.5M transformer residual was functionally deleted).
     history_anchor_enabled: bool = True
-    history_anchor_res_gate_init: float = 0.10
-    history_anchor_res_gate_max: float = 0.30
+    history_anchor_res_gate_init: float = 0.5
+    history_anchor_res_gate_max: float = 1.0
     history_anchor_dim: int = 64
     in_context_ridge_enabled: bool = True
     in_context_ridge_lam: float = 10.0
     in_context_ridge_dedup_alpha: float = 0.50
+    # #1026 P0-2: memory-bounded in-context ridge for full-history l_slow=4096. When L_slow exceeds
+    # this block size, the dedup similarity and the Gram/RHS accumulation are computed in L-blocks
+    # (padded to a static multiple) instead of materializing (B, L, L) / (B, M, L, Da) full tensors.
+    # 0 disables chunking (naive full-tensor path, bit-identical to pre-#1026 behavior).
+    in_context_ridge_chunk_l: int = 512
     # Step-0 / V4 BiLevel-CatRidge upgrades (docs/V4_FRONTIER_RESEARCH.md Axis 2 / Exp #2):
     # Matches unified_v3.py:760 with catalog background Gram (bg*L)*G_all, length-adaptive lam(L),
     # sticky/recency/negative skip terms, and SNR-preserving un-normalized sol_r (100% XLA static-shape!).
@@ -80,7 +87,9 @@ class AudioHSTUConfig:
     in_context_ridge_neg_alpha: float = 0.50
     in_context_ridge_neg_target: float = 0.50
     in_context_ridge_preserve_snr: bool = True
-    aspect_gate_floor: float = 0.55
+    # #1026 P0-4: aspect gate floor removed (was 0.55, forcing g_u near-uniform; measured Spearman
+    # 0.9982 vs uniform, i.e. aspect routing was muted). 0.0 lets the gate route freely.
+    aspect_gate_floor: float = 0.0
     aspect_gate_temp: float = 1.5
     top4_aspect_prior_logit: float = 0.0  # #774: optional warm prior boost on aspects [7, 6, 2, 5]
     scoring_mode: str = "hybrid_coupled"  # "aspect_maxsim" | "coupled_maxsim" | "hybrid_coupled"
@@ -160,6 +169,8 @@ class AudioHSTUConfig:
             raise ValueError("in_context_ridge_sticky_boost and in_context_ridge_rec_boost must be >= 0")
         if float(self.in_context_ridge_neg_alpha) < 0.0 or float(self.in_context_ridge_neg_target) < 0.0:
             raise ValueError("in_context_ridge_neg_alpha and in_context_ridge_neg_target must be >= 0")
+        if int(self.in_context_ridge_chunk_l) < 0:
+            raise ValueError(f"in_context_ridge_chunk_l must be >= 0, got {self.in_context_ridge_chunk_l}")
 
     @classmethod
     def base(cls, **overrides: Any) -> AudioHSTUConfig:

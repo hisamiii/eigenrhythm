@@ -488,6 +488,98 @@ class DriveV3Client:
         resp.raise_for_status()
         return resp.content
 
+    def download_to_file(
+        self,
+        file_id: str,
+        dest: Path,
+        *,
+        expected_size: int | None = None,
+        expected_md5: str | None = None,
+        chunk_bytes: int = 16 * 1024 * 1024,
+        max_retries: int | None = None,
+    ) -> dict[str, Any]:
+        """#1020 section 4.3: stream a Drive API v3 file to disk in bounded chunks.
+
+        Unlike `download_bytes` this never buffers the whole file in RAM. Downloads into
+        `<dest>.part` with HTTP Range resume across retries, verifies size + MD5 fail-closed,
+        then atomically renames to `dest`. A corrupt partial is deleted so it can never poison
+        a later resume.
+        """
+        retries = int(max_retries if max_retries is not None else self.max_retries)
+        meta_resp = self._request_with_retry(
+            "GET", f"{DRIVE_API_BASE}/files/{file_id}",
+            params={"fields": "id,name,size,md5Checksum"},
+        )
+        meta_resp.raise_for_status()
+        meta = meta_resp.json()
+        size = int(expected_size if expected_size is not None else (meta.get("size") or -1))
+        md5_expected = str(expected_md5 or meta.get("md5Checksum") or "").lower()
+        if size < 0:
+            raise RuntimeError(f"FAIL-CLOSED: Drive file {file_id} reports unknown size")
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.parent / (dest.name + ".part")
+
+        for attempt in range(retries):
+            offset = part.stat().st_size if part.is_file() else 0
+            if offset >= size:
+                break
+            extra = {"Range": f"bytes={offset}-"} if offset > 0 else None
+            try:
+                with self._sess.get(
+                    f"{DRIVE_API_BASE}/files/{file_id}",
+                    params={"alt": "media"},
+                    headers=self._headers(extra),
+                    stream=True,
+                    timeout=180,
+                ) as resp:
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        time.sleep(min(2.0**attempt, 30.0))
+                        continue
+                    if resp.status_code not in (200, 206):
+                        resp.raise_for_status()
+                    if offset > 0 and resp.status_code == 200:
+                        # server ignored the Range header: restart from scratch, never append
+                        offset = 0
+                    mode = "ab" if offset > 0 else "wb"
+                    with part.open(mode) as f:
+                        for chunk in resp.iter_content(chunk_size=chunk_bytes):
+                            if chunk:
+                                f.write(chunk)
+                if part.stat().st_size >= size:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                resp_obj = getattr(exc, "response", None)
+                code = getattr(resp_obj, "status_code", 0) if resp_obj is not None else 0
+                if 400 <= int(code) < 500 and int(code) != 429:
+                    raise  # non-retryable client error: fail closed immediately
+                if attempt + 1 >= retries:
+                    raise
+                time.sleep(min(2.0**attempt, 30.0))
+
+        if not part.is_file() or part.stat().st_size != size:
+            got = part.stat().st_size if part.is_file() else -1
+            raise RuntimeError(f"FAIL-CLOSED DRIVE DOWNLOAD SIZE MISMATCH for {file_id}: expected={size} got={got}")
+        local_md5, local_sha256, local_size = md5_and_sha256_file(part)
+        if local_size != size:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"FAIL-CLOSED DRIVE DOWNLOAD SIZE MISMATCH for {file_id}: expected={size} got={local_size}")
+        if md5_expected and local_md5 != md5_expected:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"FAIL-CLOSED DRIVE DOWNLOAD MD5 MISMATCH for {file_id}: expected={md5_expected} got={local_md5}"
+            )
+        part.replace(dest)
+        return {
+            "id": str(meta.get("id") or file_id),
+            "name": str(meta.get("name") or dest.name),
+            "size": local_size,
+            "md5": local_md5,
+            "sha256": local_sha256,
+            "verified": True,
+            "path": str(dest),
+        }
+
     def upload_file_verified(
         self,
         local_path: Path,

@@ -655,6 +655,100 @@ def _score_pure_audio_unified_v3(
     ).astype(np.float32)
 
 
+def loo_artist_centroid_scores(scores: np.ndarray, arts: np.ndarray) -> np.ndarray:
+    """LOO artist-centroid scores from a `(U, N)` track-score matrix (unseen-artist safe):
+    `s_ar[u, i] = mean(scores[u, j])` over `j != i` with `arts[j] == arts[i]`, falling back to
+    `scores[u, i]` for 1-track artists. Single shared implementation for the legacy
+    `artist_coherence_035` block and the #1026 matched-protocol helpers (AGENTS.md single-source rule).
+    """
+    sc = np.asarray(scores, dtype=np.float32)
+    arts_arr = np.asarray(arts, dtype=np.int64)
+    uniq_a, inv_a, cnt_a = np.unique(arts_arr, return_inverse=True, return_counts=True)
+    a_sum = np.zeros((sc.shape[0], len(uniq_a)), dtype=np.float32)
+    np.add.at(a_sum.T, inv_a, sc.T)
+    denom_a = np.maximum(cnt_a[inv_a] - 1, 1).astype(np.float32)[None, :]
+    return np.where((cnt_a[inv_a] > 1)[None, :], (a_sum[:, inv_a] - sc) / denom_a, sc).astype(np.float32)
+
+
+def zscore_excl_seen_rows(mat: np.ndarray, user_seen: list[np.ndarray]) -> np.ndarray:
+    """Per-user z-score strictly on items outside the user's seen history (matches
+    `EigenRhythmUnifiedV3.score_components._zscore_excl_seen`, Audit #5 P1-7)."""
+    arr = np.asarray(mat, dtype=np.float32)
+    U, N = arr.shape
+    out = np.empty_like(arr)
+    for ui in range(U):
+        row = arr[ui]
+        seen = np.asarray(user_seen[ui], dtype=np.int64) if ui < len(user_seen) else np.zeros((0,), dtype=np.int64)
+        seen = seen[(seen >= 0) & (seen < N)]
+        if 0 < seen.size < N:
+            m = np.ones(N, dtype=bool)
+            m[seen] = False
+            ref = row[m]
+        else:
+            ref = row
+        mu = float(ref.mean()) if ref.size > 0 else 0.0
+        sd = float(ref.std()) if ref.size > 0 else 1.0
+        if sd < 1e-8:
+            sd = 1.0
+        out[ui] = (row - mu) / sd
+    return out
+
+
+def matched_protocol_hstu_scores(
+    scores_raw: np.ndarray,
+    user_seen: list[np.ndarray],
+    arts: np.ndarray,
+    *,
+    beta: float = 0.35,
+    tau: float = 2.0,
+) -> np.ndarray:
+    """#1026 matched protocol for an AudioHSTU checkpoint, apples-to-apples with #622b `0.14411`:
+    per-user z-score excl seen (the unified_v3 per-view fusion semantics) + LOO artist coherence
+    `combine_track_and_artist_coherence(beta=0.35, tau=2.0, variance_preserve=True)`.
+    Pass CSLS-ON scores (`score_hstu_catalog`'s `scores_csls`) for the full matched protocol.
+    """
+    s_tr = zscore_excl_seen_rows(scores_raw, user_seen)
+    s_ar = zscore_excl_seen_rows(loo_artist_centroid_scores(scores_raw, arts), user_seen)
+    return combine_track_and_artist_coherence(
+        s_tr, s_ar, arts, beta=beta, tau=tau, variance_preserve=True
+    ).astype(np.float32)
+
+
+def fuse_hstu_sixth_view(
+    s_tr_5v: np.ndarray,
+    s_ar_5v: np.ndarray | None,
+    hstu_scores: np.ndarray,
+    user_seen: list[np.ndarray],
+    arts: np.ndarray,
+    *,
+    w_hstu: float = 1.0,
+    w_sum_5v: float = 5.0,
+    beta: float = 0.35,
+    tau: float = 2.0,
+) -> np.ndarray:
+    """#1026 P2: run the generational AudioHSTU as a SIXTH fused view inside the
+    `EigenRhythmUnifiedV3` protocol instead of a standalone scorer. The 5-view fused track/artist
+    scores (what `score_components` returns, already divided by its weight sum) are re-weighted with
+    the HSTU view's zscore_excl_seen track + LOO-artist scores, then artist-coherence combined
+    exactly like #622b. `w_sum_5v` is the 5-view weight sum (5 heads x (0.88 ridge + 0.12 csls) = 5.0).
+    """
+    w5 = float(w_sum_5v)
+    wh = float(w_hstu)
+    w_sum = w5 + wh
+    if w_sum <= 0.0:
+        raise ValueError(f"w_sum_5v + w_hstu must be > 0, got {w_sum}")
+    z_h = zscore_excl_seen_rows(hstu_scores, user_seen)
+    z_h_ar = zscore_excl_seen_rows(loo_artist_centroid_scores(hstu_scores, arts), user_seen)
+    s_tr = (np.asarray(s_tr_5v, dtype=np.float32) * w5 + wh * z_h) / w_sum
+    if s_ar_5v is not None:
+        s_ar = (np.asarray(s_ar_5v, dtype=np.float32) * w5 + wh * z_h_ar) / w_sum
+    else:
+        s_ar = z_h_ar
+    return combine_track_and_artist_coherence(
+        s_tr, s_ar, arts, beta=beta, tau=tau, variance_preserve=True
+    ).astype(np.float32)
+
+
 def _compute_csls_r_cpu(
     x: np.ndarray,
     k: int = 5,
@@ -1634,9 +1728,9 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
 
         # --- B. End-to-End AudioHSTU-ColBERT Eval ---
         user_batches = (
-            build_hstu_user_batches_bench_p6(eval_users, l_fast=256, l_slow=256)
+            build_hstu_user_batches_bench_p6(eval_users, l_fast=int(getattr(args, "l_fast", 256)), l_slow=int(getattr(args, "l_slow", 256)))
             if suite == "bench_p6"
-            else build_hstu_user_batches_ug1k(corpus["c_splits"], l_fast=256, l_slow=256)
+            else build_hstu_user_batches_ug1k(corpus["c_splits"], l_fast=int(getattr(args, "l_fast", 256)), l_slow=int(getattr(args, "l_slow", 256)))
         )
 
         def _eval_sc_hstu(sc: np.ndarray) -> dict[str, Any]:
@@ -1882,9 +1976,9 @@ def run_single_hstu_eval(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         ub = (
-            build_hstu_user_batches_bench_p6(eval_users, l_fast=256, l_slow=256)
+            build_hstu_user_batches_bench_p6(eval_users, l_fast=int(getattr(args, "l_fast", 256)), l_slow=int(getattr(args, "l_slow", 256)))
             if suite == "bench_p6"
-            else build_hstu_user_batches_ug1k(corpus["c_splits"], l_fast=256, l_slow=256)
+            else build_hstu_user_batches_ug1k(corpus["c_splits"], l_fast=int(getattr(args, "l_fast", 256)), l_slow=int(getattr(args, "l_slow", 256)))
         )
         sc_out = score_hstu_catalog(
             hstu_m, asp, arc, dyn, ub, device=device, pure_audio_only=False, allow_mask=suite_allow_mask
@@ -1899,16 +1993,26 @@ def run_single_hstu_eval(args: argparse.Namespace) -> dict[str, Any]:
         # Also compute apples-to-apples LOO unseen-artist coherence (beta=0.35, tau=2.0, variance_preserve=True)
         # matching the exact #622b PA & v3_init ridge protocol in _score_pure_audio_unified_v3 (100% unseen artists!).
         sc_raw_m = sc_out["scores_raw"]
-        uniq_a, inv_a, cnt_a = np.unique(arts, return_inverse=True, return_counts=True)
-        a_sum = np.zeros((sc_raw_m.shape[0], len(uniq_a)), dtype=np.float32)
-        np.add.at(a_sum.T, inv_a, sc_raw_m.T)
-        denom_a = np.maximum(cnt_a[inv_a] - 1, 1).astype(np.float32)[None, :]
-        s_ar = np.where((cnt_a[inv_a] > 1)[None, :], (a_sum[:, inv_a] - sc_raw_m) / denom_a, sc_raw_m)
+        s_ar = loo_artist_centroid_scores(sc_raw_m, arts)
         sc_ac = combine_track_and_artist_coherence(sc_raw_m, s_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
         m_ac = (
             eval_scores_bench_p6(sc_ac, eval_users, arts, long_tail_mask=long_tail_mask)
             if suite == "bench_p6"
             else eval_scores_ug1k(sc_ac, corpus, arts)
+        )
+
+        # #1026 matched protocol: CSLS-ON scores + zscore_excl_seen + artist_coherence(beta=0.35),
+        # the exact #622b 0.14411 / 0.05606 protocol, so #835 and generational checkpoints compare
+        # apples-to-apples against the 5-head baseline.
+        user_seen = [
+            ub["h_idx"][ui][ub["h_mask"][ui]].astype(np.int64)
+            for ui in range(int(ub["h_idx"].shape[0]))
+        ]
+        sc_matched = matched_protocol_hstu_scores(sc_out["scores_csls"], user_seen, arts, beta=0.35, tau=2.0)
+        m_matched = (
+            eval_scores_bench_p6(sc_matched, eval_users, arts, long_tail_mask=long_tail_mask)
+            if suite == "bench_p6"
+            else eval_scores_ug1k(sc_matched, corpus, arts)
         )
 
         cgeom = compute_hstu_collapse_geometry(
@@ -1921,12 +2025,14 @@ def run_single_hstu_eval(args: argparse.Namespace) -> dict[str, Any]:
             "raw_maxsim": m_raw,
             "top5_csls": m_csls,
             "artist_coherence_035": m_ac,
+            "matched_protocol_csls_ac035": m_matched,
             "collapse_geometry": cgeom,
             "emb_norm_vs_playcount_pre_l2": norm_pre,
         }
         print(
             f"[{suite}] raw={m_raw} | csls_ndcg={m_csls.get('cold_ndcg@20', m_csls.get('cap2_ndcg@20'))} "
             f"| art_coh_ndcg={m_ac.get('cold_ndcg@20', m_ac.get('cap2_ndcg@20'))} "
+            f"| matched_ndcg={m_matched.get('cold_ndcg@20', m_matched.get('cap2_ndcg@20'))} "
             f"| xcorr={cgeom['cross_user_score_corr']} g_eff={cgeom['g_u_eff']} "
             f"within_cos={cgeom['within_user_proto_cos']} pre_l2_pc_corr={norm_pre['corr_log_playcount']:.4f}",
             flush=True,
@@ -1955,6 +2061,8 @@ def main() -> int:
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--batch-tracks", type=int, default=16)
     p.add_argument("--num-workers", type=int, default=3)
+    p.add_argument("--l-fast", type=int, default=256, help="Fast history length for HSTU eval batches")
+    p.add_argument("--l-slow", type=int, default=256, help="Slow memory length (#1026 P0-2: pass 4096 for full-history generational eval)")
     p.add_argument("--seed", type=int, default=7)
     args = p.parse_args()
     if args.single_hstu_ckpt:

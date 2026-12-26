@@ -25,6 +25,36 @@ def scheduled_maxsim_temp(
     return float(t_end + (t_start - t_end) * cos_w)
 
 
+def shuffled_positives_null_control(
+    pos_mask: torch.Tensor,
+    pos_weights: torch.Tensor | None = None,
+    *,
+    seed: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """#1026 P0-5 batch-internal null control: permute positive-target rows across the batch so each
+    row is scored against another user's positives ("same loss, shuffled positives").
+
+    A healthy ranker must sit near chance on this control (infonce ~ ln C, retrieval auc ~ 0.50);
+    if the real loss barely moves under the shuffle, the objective is not measuring ranking quality.
+    The permutation is drawn on CPU with an optional fixed `seed` (deterministic logs) and moved to
+    the mask's device, so it works identically on CPU/CUDA/XLA.
+    """
+    if pos_mask.ndim != 2:
+        raise ValueError(f"pos_mask must be 2D (B, C), got {tuple(pos_mask.shape)}")
+    B = int(pos_mask.shape[0])
+    if pos_weights is not None and pos_weights.shape != pos_mask.shape:
+        raise ValueError(f"pos_weights shape {tuple(pos_weights.shape)} != pos_mask {tuple(pos_mask.shape)}")
+    if B < 2:
+        return pos_mask.clone(), (pos_weights.clone() if pos_weights is not None else None)
+    gen = torch.Generator(device="cpu")
+    if seed is not None:
+        gen.manual_seed(int(seed))
+    perm = torch.randperm(B, generator=gen).to(pos_mask.device)
+    null_mask = pos_mask[perm].clone()
+    null_weights = pos_weights[perm].clone() if pos_weights is not None else None
+    return null_mask, null_weights
+
+
 @dataclass
 class AudioHSTULossConfig:
     """Loss weighting for log-Q debiased InfoNCE, prototype load-balance/diversity, one-and-done soft negs, and skip veto."""
