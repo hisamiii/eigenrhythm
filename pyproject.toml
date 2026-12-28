@@ -1,7 +1,7 @@
 [project]
 name = "eigenrhythm"
 version = "0.4.0"
-description = "Local-first personal audio music discovery engine: multi-depth audio embeddings, ACT-R listening memory, Perceiver MIL taste model, multi-source audio resolvers, and OpenSubsonic / Poweramp sync."
+description = "Audio-first music representation learning and taste-anchored retrieval engine."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12,<3.14"
